@@ -2,7 +2,7 @@
 #include "Config.h"
 #include "OdriveComm.h"
 #include "DistanceController.h"
-#include "Bearingcontroller.h"
+// #include "Bearingcontroller.h"
 
 // --- DistanceController ---
 static DistanceController distController = []() {
@@ -11,28 +11,8 @@ static DistanceController distController = []() {
     return DistanceController(cfg);
 }();
 
-// --- BearingController ---
-static BearingController bearingController = []() {
-    BearingControllerConfig cfg;
-    cfg.kp              = BEARING_KP;
-    cfg.ki              = BEARING_KI;
-    cfg.kd              = BEARING_KD;
-    cfg.kd_filter_alpha = BEARING_KD_FILTER_ALPHA;
-    cfg.deadband_rad    = BEARING_DEADBAND_RAD;
-    cfg.integral_clamp  = BEARING_INTEGRAL_CLAMP;
-    cfg.max_omega       = BEARING_MAX_OMEGA;
-    return BearingController(cfg);
-}();
-
 // --- State ---
-static float g_bearing_filtered   = 0.0f;
-static bool  g_bearing_lpf_ready  = false;
-static float g_omega_prev         = 0.0f; // for omega ramp
 static bool  distControllerReady  = false;
-static bool  bearingControllerReady = false;
-// NEW: for freshness-gated bearing updates
-static float         g_omega_raw            = 0.0f; // last PID output, held between real UWB updates
-static unsigned long g_last_bearing_update_ms = 0;   // for computing real dt between updates
 
 //================================================================================
 // Helpers
@@ -79,18 +59,10 @@ void handleStateTransition(ControlState desired_state) {
 
     if (g_control_state == STATE_VELOCITY_AUTO && desired_state != STATE_VELOCITY_AUTO) {
         distController.reset();
-        bearingController.reset();
-        distControllerReady    = false;
-        bearingControllerReady = false;
-        g_bearing_lpf_ready    = false;
-        g_bearing_filtered     = 0.0f;
-        g_omega_prev           = 0.0f;
+        
         g_current_vel_left     = 0.0f;
         g_current_vel_right    = 0.0f;
-        // NEW:
-        g_omega_raw              = 0.0f;
-        g_last_bearing_update_ms = 0;
-        g_uwb_data_fresh         = false;
+        
     }
 
     // NEW: entering torque mode from anywhere else should start the torque
@@ -142,11 +114,6 @@ void executeControlState() {
                 distController.reset();
                 distControllerReady = true;
             }
-            if (!bearingControllerReady) {
-                bearingController.reset();
-                g_omega_prev = 0.0f;
-                bearingControllerReady = true;
-            }
 
             // --- USB serial override ---
             if (millis() - g_last_auto_command_time < AUTO_FAILSAFE_TIMEOUT_MS) {
@@ -178,75 +145,8 @@ void executeControlState() {
                 AUTO_SERIAL.println(g_uwb_data.bearing_valid ? 1 : 0);
             #endif
 
-// --- Authority from current speed (computed every cycle, not gated) ---
-            float current_speed = (g_current_vel_right + g_current_vel_left) / 2.0f;
-            float authority = constrain(current_speed / STEER_FULL_AUTHORITY_VEL, 0.0f, 1.0f);
-
-            // --- Bearing LPF + PID: only recompute when a NEW UWB packet has
-            // actually arrived. Previously this ran every 20ms tick even when
-            // g_uwb_data still held the same packet from 100-400ms ago, which
-            // both fed the LPF a repeated value and made the PID's derivative
-            // term assume a fixed 20ms dt that wasn't real. ---
-            if (g_uwb_data_fresh) {
-                g_uwb_data_fresh = false;
-
-                unsigned long now_ms = millis();
-                float dt_s = (g_last_bearing_update_ms == 0)
-                    ? 0.02f
-                    : constrain((now_ms - g_last_bearing_update_ms) / 1000.0f, 0.01f, 1.0f);
-                g_last_bearing_update_ms = now_ms;
-
-                if (g_uwb_data.bearing_valid) {
-                    float bearing_raw = g_uwb_data.bearing_rad;
-                    if (!g_bearing_lpf_ready) {
-                        g_bearing_filtered = bearing_raw;
-                        g_bearing_lpf_ready = true;
-                    } else {
-                        g_bearing_filtered = BEARING_LPF_ALPHA * bearing_raw
-                                           + (1.0f - BEARING_LPF_ALPHA) * g_bearing_filtered;
-                    }
-                    g_omega_raw = bearingController.update(g_bearing_filtered, authority, dt_s);
-                } else {
-                    g_bearing_filtered *= 0.9f;
-                    g_bearing_lpf_ready = false;
-                    g_omega_raw = 0.0f;
-                    bearingController.reset();
-                }
-            }
-            // else: g_omega_raw holds whatever it was last real update -- the
-            // ramp below still runs every cycle, so the cart doesn't freeze,
-            // it just steers toward the last known-good target until fresh
-            // data arrives.
-
-            // Scale by CURRENT authority (every cycle) and apply STEER_DIR
-            float omega_target = g_omega_raw * authority * STEER_DIR;
-
-            // --- Omega ramp: prevents snap-turning when stiction breaks ---
-            // The cart may resist turning until friction is overcome, then
-            // snap through it. Ramping omega prevents a burst of differential
-            // at the moment of breakaway.
-            float omega_delta = omega_target - g_omega_prev;
-            float omega_scaled = g_omega_prev
-                + constrain(omega_delta, -OMEGA_RAMP_RATE, OMEGA_RAMP_RATE);
-            g_omega_prev = omega_scaled;
-
-            // Floor only protects an ACTIVE turn from saturating a wheel to
-            // zero -- when omega_scaled is ~0 (going straight / holding
-            // position), there's no differential to protect, so the floor
-            // must be 0 too, or v_forward=0 gets forced up to MIN_WHEEL_VEL
-            // and the cart creeps with no steering command at all.
-            bool  is_turning  = fabsf(omega_scaled) > TURN_EPSILON;
-            float wheel_floor = is_turning ? MIN_WHEEL_VEL : 0.0f;
-
-            float max_diff = is_turning ? fmaxf(v_forward - wheel_floor, 0.0f) : 0.0f;
-            float diff = constrain(omega_scaled * STEER_MIX_SCALE, -max_diff, max_diff);
-
-            // --- Mix: v_forward ± differential, no reverse on either wheel ---
-            float v_left  = constrain(v_forward + diff, wheel_floor, MAX_VELOCITY_RPS);
-            float v_right = constrain(v_forward - diff, wheel_floor, MAX_VELOCITY_RPS);
-
-            g_current_vel_right = applyAsymmetricRamp(v_right, g_current_vel_right);
-            g_current_vel_left  = applyAsymmetricRamp(v_left,  g_current_vel_left);
+            g_current_vel_right = applyAsymmetricRamp(v_forward, g_current_vel_right);
+            g_current_vel_left  = applyAsymmetricRamp(v_forward,  g_current_vel_left);
 
             // --- Output ---
 
@@ -257,13 +157,6 @@ void executeControlState() {
             AUTO_SERIAL.print(millis());                          AUTO_SERIAL.print(",");
             AUTO_SERIAL.print(dist, 4);                            AUTO_SERIAL.print(",");
             AUTO_SERIAL.print(g_uwb_data.bearing_rad, 5);          AUTO_SERIAL.print(",");
-            AUTO_SERIAL.print(g_bearing_filtered, 5);              AUTO_SERIAL.print(",");
-            AUTO_SERIAL.print(bearingController.getLastError(), 5);AUTO_SERIAL.print(",");
-            AUTO_SERIAL.print(bearingController.getIntegral(), 5); AUTO_SERIAL.print(",");
-            AUTO_SERIAL.print(bearingController.getLastDerivative(), 5); AUTO_SERIAL.print(",");
-            AUTO_SERIAL.print(g_omega_raw, 5);                     AUTO_SERIAL.print(",");
-            AUTO_SERIAL.print(omega_scaled, 5);                    AUTO_SERIAL.print(",");
-            AUTO_SERIAL.print(authority, 3);                       AUTO_SERIAL.print(",");
             AUTO_SERIAL.print(v_forward, 4);                       AUTO_SERIAL.print(",");
             AUTO_SERIAL.print(-g_current_vel_right, 4);            AUTO_SERIAL.print(",");
             AUTO_SERIAL.println(g_current_vel_left, 4);
@@ -272,16 +165,11 @@ void executeControlState() {
 #if AUTO_DRY_RUN
             AUTO_SERIAL.print("DRY | dist=");   AUTO_SERIAL.print(dist, 2);
             AUTO_SERIAL.print("m | brg=");
-            AUTO_SERIAL.print(g_bearing_filtered * 180.0f / PI, 1);
-            if (!g_uwb_data.bearing_valid) AUTO_SERIAL.print("(1A)");
-            AUTO_SERIAL.print("deg | auth=");   AUTO_SERIAL.print(authority, 2);
             AUTO_SERIAL.print(" | vfwd=");      AUTO_SERIAL.print(v_forward, 2);
-            AUTO_SERIAL.print(" | omega=");     AUTO_SERIAL.print(omega_scaled, 3);
             AUTO_SERIAL.print(" | vR=");        AUTO_SERIAL.print(-g_current_vel_right, 2);
             AUTO_SERIAL.print(" | vL=");        AUTO_SERIAL.print(g_current_vel_left, 2);
             AUTO_SERIAL.print(" | dErr=");      AUTO_SERIAL.print(distController.getLastError(), 2);
-            AUTO_SERIAL.print(" | bErr=");      AUTO_SERIAL.print(bearingController.getLastError() * 180.0f / PI, 1);
-            AUTO_SERIAL.print("deg | bD=");     AUTO_SERIAL.println(bearingController.getLastDerivative(), 3);
+
 #else
     #if !TUNING_MODE
             sendOdriveVelocity(-g_current_vel_right, g_current_vel_left);

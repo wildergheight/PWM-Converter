@@ -54,45 +54,6 @@ constexpr float MAX_VELOCITY_RPS = 3.0f;
 constexpr float VEL_ACCEL_LIMIT  = 1.5f;
 constexpr float VEL_DECEL_LIMIT  = 10.0f;
 
-// --- Bearing / Steering ---
-
-// Flip to 1.0f if steering direction reverses
-constexpr float STEER_DIR = -1.0f;
-
-// Differential wheel speed per unit of omega (rad/s → RPS).
-// Adjust this before changing kp - it's the cleanest authority knob.
-constexpr float STEER_MIX_SCALE = 3.0f;
-
-// Forward speed at which full steering authority is granted (RPS).
-constexpr float STEER_FULL_AUTHORITY_VEL = 0.3f;
-
-// Max change in omega per 20ms cycle. Prevents snap-turning when static
-// friction breaks. Lower = smoother initiation; raise if turns feel sluggish.
-constexpr float OMEGA_RAMP_RATE = 0.04f;
-
-constexpr float MIN_WHEEL_VEL = 0.15f; // never let an active wheel go below this
-constexpr float TURN_EPSILON    = 0.01f; // |omega_scaled| below this = "going straight", no floor applies
-
-// --- BearingController gains ---
-// kp:  proportional - raise if slow to react, lower if oscillates
-// ki:  integral - keep small, bearing is noisy
-// kd:  derivative - key for "turn earlier + dampen overshoot"
-//      raise if still slow to initiate, lower if D-term causes jitter
-constexpr float BEARING_KP              = 2.0f;
-constexpr float BEARING_KI              = 0.05f;
-constexpr float BEARING_KD              = 0.3f;
-constexpr float BEARING_KD_FILTER_ALPHA = 0.4f;  // smooths derivative term
-constexpr float BEARING_DEADBAND_RAD    = 0.140f; // ±8°
-constexpr float BEARING_INTEGRAL_CLAMP  = 0.3f;
-constexpr float BEARING_MAX_OMEGA       = 0.8f;
-
-// Bearing input low-pass filter [0,1].
-// Raised from 0.1 to 0.3 - the heavy 0.1 filter caused too much lag,
-// delaying bearing response by ~0.6s. At 0.3 response is ~0.2s which
-// is much better for walking-speed tracking. The derivative term now
-// compensates for the noisier but faster signal.
-constexpr float BEARING_LPF_ALPHA = 0.3f;
-
 // --- Battery & LVC ---
 constexpr bool  ENABLE_LOW_VOLTAGE_CUTOFF = true;
 constexpr float LOW_VOLTAGE_CUTOFF        = 32.0f;
