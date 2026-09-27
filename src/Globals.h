@@ -45,6 +45,8 @@ extern unsigned long            g_last_scan_time;
 
 extern UWBData                  g_uwb_data;
 extern volatile unsigned long   g_last_uwb_data_time;
+extern volatile unsigned long   g_last_bearing_valid_time; // updated only when bearing_valid packets arrive
+
 
 // --- UWB Eval Logging ---
 // Filled inside the ESP-NOW recv callback (onDataRecv), printed from

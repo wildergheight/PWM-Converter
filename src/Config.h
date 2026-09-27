@@ -20,7 +20,7 @@
 #define RAW_UWB_CSV_LOG false
 
 // Config.h — new flag alongside RAW_UWB_CSV_LOG
-#define FULL_STATE_CSV_LOG true
+#define FULL_STATE_CSV_LOG false
 
 // --- Auto Dry Run ---
 #define AUTO_DRY_RUN true
@@ -53,6 +53,41 @@ constexpr float TORQUE_RAMP_RATE     = 2.0f;
 constexpr float MAX_VELOCITY_RPS = 3.0f;
 constexpr float VEL_ACCEL_LIMIT  = 1.5f;
 constexpr float VEL_DECEL_LIMIT  = 10.0f;
+
+// --- Bearing / Steering ---
+// Hysteresis-gated turn state, not a continuous PID -- the UWB bearing is
+// noisy/dropout-prone and the drivetrain has enough static friction that
+// small continuous differential commands are unreliable (do nothing, then
+// lurch). See ControlLogic.cpp's STATE_VELOCITY_AUTO for how these combine.
+
+// Light smoothing on raw bearing before comparing against zones -- just
+// enough to average out sensor jitter. No derivative term.
+constexpr float BEARING_LPF_ALPHA = 0.3f;
+
+// Enter/exit thresholds for "turn toward the tag" (hysteresis: exit < enter,
+// so noise near the boundary doesn't flicker the turn state).
+constexpr float BEARING_DEADBAND_RAD      = 0.30f;  // ~17 deg, enter a turn
+constexpr float BEARING_DEADBAND_EXIT_RAD = 0.15f;  // ~9 deg, exit to straight
+
+// Enter/exit thresholds for "wide angle" -- cap forward speed while the tag
+// is far off to one side (or bearing is invalid) instead of closing
+// distance while barely turning and losing the tag entirely.
+constexpr float BEARING_WIDE_ANGLE_RAD      = 0.8f;  // ~46 deg
+constexpr float BEARING_WIDE_ANGLE_EXIT_RAD = 0.6f;  // ~34 deg
+
+// Forward speed cap while cautious (wide angle or bearing invalid).
+constexpr float SEARCH_MAX_VEL = 0.35f * MAX_VELOCITY_RPS;
+
+// Never attempt a turn below this forward speed -- go straight until
+// moving; the drivetrain can't turn reliably at a standstill.
+constexpr float MIN_TURN_VEL = 0.3f;
+
+// Inside wheel speed as a fraction of the outside wheel during a turn.
+constexpr float TURN_INSIDE_RATIO = 0.72f; // 70-75% range
+
+// How long bearing can stay invalid before treating the tag as lost and
+// braking, rather than continuing to guess a direction indefinitely.
+constexpr unsigned long BEARING_LOST_STOP_MS = 2000;
 
 // --- Battery & LVC ---
 constexpr bool  ENABLE_LOW_VOLTAGE_CUTOFF = true;

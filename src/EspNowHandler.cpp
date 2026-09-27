@@ -21,6 +21,10 @@ static void onDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len)
         unsigned long now = millis();
         g_last_uwb_data_time = now;
 
+        if (g_uwb_data.bearing_valid) {
+            g_last_bearing_valid_time = now;
+        }
+
         #if UWB_EVAL_LOG
             g_uwb_eval_gap_ms        = (g_eval_last_pkt_time == 0) ? 0 : (now - g_eval_last_pkt_time);
             g_eval_last_pkt_time     = now;

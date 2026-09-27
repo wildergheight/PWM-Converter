@@ -11,6 +11,7 @@ volatile bool g_uwb_data_fresh = false;
 
 UWBData g_uwb_data = {0.0f, 0.0f, false};
 volatile unsigned long g_last_uwb_data_time = 0;
+volatile unsigned long g_last_bearing_valid_time = 0;
 
 volatile bool          g_uwb_eval_pending       = false;
 volatile unsigned long g_uwb_eval_t_ms          = 0;

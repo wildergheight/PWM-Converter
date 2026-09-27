@@ -2,7 +2,6 @@
 #include "Config.h"
 #include "OdriveComm.h"
 #include "DistanceController.h"
-// #include "Bearingcontroller.h"
 
 // --- DistanceController ---
 static DistanceController distController = []() {
@@ -11,8 +10,16 @@ static DistanceController distController = []() {
     return DistanceController(cfg);
 }();
 
+// Discrete turn state, hysteresis-gated against the BEARING_* zone
+// thresholds in Config.h -- not a continuously varying PID output.
+enum TurnState { TURN_STRAIGHT, TURN_LEFT, TURN_RIGHT };
+
 // --- State ---
-static bool  distControllerReady  = false;
+static bool      distControllerReady = false;
+static float     g_bearing_filtered  = 0.0f;
+static bool      g_bearing_lpf_ready = false;
+static TurnState g_turn_state        = TURN_STRAIGHT;
+static bool      g_wide_angle        = false; // cautious/speed-cap hysteresis
 
 //================================================================================
 // Helpers
@@ -34,6 +41,9 @@ ControlState determineDesiredState() {
     bool espnow_failsafe = (millis() - g_last_espnow_command_time > ESPNOW_FAILSAFE_TIMEOUT_MS);
     bool auto_override   = (millis() - g_last_auto_command_time   < AUTO_FAILSAFE_TIMEOUT_MS);
     bool uwb_fresh       = (millis() - g_last_uwb_data_time       < UWB_FAILSAFE_TIMEOUT_MS);
+    bool bearing_lost    = (millis() - g_last_bearing_valid_time   > BEARING_LOST_STOP_MS);
+
+    g_bearing_fault = bearing_lost;
 
     if (espnow_failsafe || espnowData.button_state) {
         return STATE_BRAKING;
@@ -48,6 +58,10 @@ ControlState determineDesiredState() {
             AUTO_SERIAL.println("AUTO: UWB invalid - braking");
             return STATE_BRAKING;
         }
+        if (espnowData.auto_mode && bearing_lost) {
+            AUTO_SERIAL.println("AUTO: bearing lost - braking");
+            return STATE_BRAKING;
+        }
         return STATE_VELOCITY_AUTO;
     } else {
         return STATE_TORQUE_ESPNOW;
@@ -59,7 +73,10 @@ void handleStateTransition(ControlState desired_state) {
 
     if (g_control_state == STATE_VELOCITY_AUTO && desired_state != STATE_VELOCITY_AUTO) {
         distController.reset();
-        
+        g_bearing_lpf_ready = false;
+        g_bearing_filtered  = 0.0f;
+        g_turn_state        = TURN_STRAIGHT;
+        g_wide_angle        = false;
         g_current_vel_left     = 0.0f;
         g_current_vel_right    = 0.0f;
         
@@ -145,8 +162,76 @@ void executeControlState() {
                 AUTO_SERIAL.println(g_uwb_data.bearing_valid ? 1 : 0);
             #endif
 
-            g_current_vel_right = applyAsymmetricRamp(v_forward, g_current_vel_right);
-            g_current_vel_left  = applyAsymmetricRamp(v_forward,  g_current_vel_left);
+            // --- Bearing: light smoothing, no derivative ---
+            if (g_uwb_data.bearing_valid) {
+                float bearing_raw = g_uwb_data.bearing_rad;
+                if (!g_bearing_lpf_ready) {
+                    g_bearing_filtered  = bearing_raw;
+                    g_bearing_lpf_ready = true;
+                } else {
+                    g_bearing_filtered = BEARING_LPF_ALPHA * bearing_raw
+                                       + (1.0f - BEARING_LPF_ALPHA) * g_bearing_filtered;
+                }
+
+                float abs_bearing = fabsf(g_bearing_filtered);
+
+                // --- Turn state: hysteresis, no continuous scaling ---
+                // Sign convention (bench-verified 9/26): bearing > 0 means
+                // the tag is to the LEFT, not the right as first assumed --
+                // dry-run testing showed L/R were swapped.
+                switch (g_turn_state) {
+                    case TURN_STRAIGHT:
+                        if (g_bearing_filtered > BEARING_DEADBAND_RAD) {
+                            g_turn_state = TURN_LEFT;
+                        } else if (g_bearing_filtered < -BEARING_DEADBAND_RAD) {
+                            g_turn_state = TURN_RIGHT;
+                        }
+                        break;
+                    case TURN_LEFT:
+                        if (g_bearing_filtered < -BEARING_DEADBAND_RAD) {
+                            g_turn_state = TURN_RIGHT; // strong reversal, skip straight
+                        } else if (g_bearing_filtered < BEARING_DEADBAND_EXIT_RAD) {
+                            g_turn_state = TURN_STRAIGHT;
+                        }
+                        break;
+                    case TURN_RIGHT:
+                        if (g_bearing_filtered > BEARING_DEADBAND_RAD) {
+                            g_turn_state = TURN_LEFT; // strong reversal, skip straight
+                        } else if (g_bearing_filtered > -BEARING_DEADBAND_EXIT_RAD) {
+                            g_turn_state = TURN_STRAIGHT;
+                        }
+                        break;
+                }
+
+                // --- Wide-angle / cautious gate ---
+                float wide_thresh = g_wide_angle ? BEARING_WIDE_ANGLE_EXIT_RAD : BEARING_WIDE_ANGLE_RAD;
+                g_wide_angle = abs_bearing > wide_thresh;
+            } else {
+                // Dropout: hold the last turn_state (don't snap to
+                // straight) and go cautious. determineDesiredState's
+                // BEARING_LOST_STOP_MS is the real backstop if this drags on.
+                g_wide_angle = true;
+            }
+
+            bool cautious = g_wide_angle || !g_uwb_data.bearing_valid;
+            if (cautious) {
+                v_forward = fminf(v_forward, SEARCH_MAX_VEL);
+            }
+
+            // --- Mix: fixed inside/outside wheel ratio, gated by speed ---
+            float v_left, v_right;
+            if (v_forward >= MIN_TURN_VEL && g_turn_state == TURN_RIGHT) {
+                v_right = v_forward * TURN_INSIDE_RATIO;
+                v_left  = v_forward;
+            } else if (v_forward >= MIN_TURN_VEL && g_turn_state == TURN_LEFT) {
+                v_left  = v_forward * TURN_INSIDE_RATIO;
+                v_right = v_forward;
+            } else {
+                v_left = v_right = v_forward;
+            }
+
+            g_current_vel_right = applyAsymmetricRamp(v_right, g_current_vel_right);
+            g_current_vel_left  = applyAsymmetricRamp(v_left,  g_current_vel_left);
 
             // --- Output ---
 
@@ -164,12 +249,15 @@ void executeControlState() {
 
 #if AUTO_DRY_RUN
             AUTO_SERIAL.print("DRY | dist=");   AUTO_SERIAL.print(dist, 2);
-            AUTO_SERIAL.print("m | brg=");
+            AUTO_SERIAL.print("m | brg=");      AUTO_SERIAL.print(g_bearing_filtered * 180.0f / PI, 1);
+            if (!g_uwb_data.bearing_valid) AUTO_SERIAL.print("(lost)");
+            AUTO_SERIAL.print("deg | turn=");
+            AUTO_SERIAL.print(g_turn_state == TURN_RIGHT ? "R" : g_turn_state == TURN_LEFT ? "L" : "-");
+            if (cautious) AUTO_SERIAL.print("(caution)");
             AUTO_SERIAL.print(" | vfwd=");      AUTO_SERIAL.print(v_forward, 2);
             AUTO_SERIAL.print(" | vR=");        AUTO_SERIAL.print(-g_current_vel_right, 2);
             AUTO_SERIAL.print(" | vL=");        AUTO_SERIAL.print(g_current_vel_left, 2);
-            AUTO_SERIAL.print(" | dErr=");      AUTO_SERIAL.print(distController.getLastError(), 2);
-
+            AUTO_SERIAL.print(" | dErr=");      AUTO_SERIAL.println(distController.getLastError(), 2);
 #else
     #if !TUNING_MODE
             sendOdriveVelocity(-g_current_vel_right, g_current_vel_left);
