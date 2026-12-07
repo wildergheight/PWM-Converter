@@ -11,7 +11,14 @@ static uint8_t g_broadcast_addr[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 static unsigned long g_eval_last_pkt_time = 0; // for inter-packet gap, eval-log scope only
 #endif
 
+// Core 3.x (ESP-IDF 5) passes a recv-info struct; core 2.x passes the raw MAC.
+// The callback never uses the sender, so only the first parameter's type differs.
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+
 static void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
+#else
+static void onDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
+#endif
     // Route by packet size:
     //   sizeof(UWBData)     = 10  → Anchor B  (packed struct)
     //   sizeof(ControlData) = 12  → T-Beam remote
