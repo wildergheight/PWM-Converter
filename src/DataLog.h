@@ -14,6 +14,9 @@
  *   dump     print the whole log as CSV
  *   erase    delete the log file
  *   logstat  file size / flash free / RAM pending / dropped rows
+ *
+ * LED feedback (no laptop needed): after a flush completes, both motor-fault
+ * LEDs blink 3x slowly. 8 fast blinks means flash is full or a write failed.
  */
 
 #include <Arduino.h>
@@ -52,3 +55,8 @@ void datalogFlushBlocking();              // drain RAM -> flash now (LVC halt, d
 void datalogDump();
 void datalogErase();
 void datalogStatus();
+
+// True while the logger is blinking the two motor-fault LEDs (3 slow blinks =
+// flushed to flash, 8 fast = flash full / write failed). OdriveComm must not
+// overwrite the LEDs while this is true.
+bool datalogLedActive();

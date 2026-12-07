@@ -26,6 +26,8 @@ struct __attribute__((packed)) LogRecord {
 };
 static_assert(sizeof(LogRecord) == 22, "LogRecord layout changed -- bump LOG_PATH version");
 
+void startBlink(uint8_t blinks, unsigned long period_ms);
+
 bool        s_fs_ok        = false;
 bool        s_full         = false;
 LogRecord*  s_buf          = nullptr;
@@ -99,6 +101,7 @@ void markFull() {
     s_full = true;
     AUTO_SERIAL.println("LOG: flash full -- 'dump' then 'erase'. Recording stopped.");
     discardAll();
+    startBlink(8, 60);
 }
 
 // Writes up to max_records from the FIFO tail to flash. Always either makes
@@ -141,6 +144,7 @@ void noteFlushProgress() {
         s_flushing = false;
         s_budget_valid = false;
         AUTO_SERIAL.printf("LOG: flushed to flash (dropped so far: %lu)\n", (unsigned long)s_dropped);
+        startBlink(3, 150);
     }
 }
 
@@ -152,6 +156,40 @@ bool cartIdle() {
                fabsf(g_last_sent_left_torque)  < 0.5f;
     }
     return false;
+}
+
+// --- LED confirmation blink (non-blocking, driven from datalogService) ---
+uint8_t       s_blink_toggles_left = 0;   // remaining LED state changes
+unsigned long s_blink_period_ms    = 0;
+unsigned long s_blink_next_ms      = 0;
+bool          s_blink_on           = false;
+
+void startBlink(uint8_t blinks, unsigned long period_ms) {
+    s_blink_toggles_left = blinks * 2;
+    s_blink_period_ms    = period_ms;
+    s_blink_next_ms      = millis();
+    s_blink_on           = false;
+}
+
+void restoreFaultLeds() {                 // hand the LEDs back to checkODriveStatus
+    digitalWrite(RIGHT_LED, g_axis0_fault ? HIGH : LOW);
+    digitalWrite(LEFT_LED,  g_axis1_fault ? HIGH : LOW);
+}
+
+void updateBlink() {
+    if (s_blink_toggles_left == 0) return;
+    if (!cartIdle()) {                    // cart is about to move: cancel, show real faults
+        s_blink_toggles_left = 0;
+        restoreFaultLeds();
+        return;
+    }
+    unsigned long now = millis();
+    if ((long)(now - s_blink_next_ms) < 0) return;
+    s_blink_on = !s_blink_on;
+    digitalWrite(RIGHT_LED, s_blink_on ? HIGH : LOW);
+    digitalWrite(LEFT_LED,  s_blink_on ? HIGH : LOW);
+    s_blink_next_ms = now + s_blink_period_ms;
+    if (--s_blink_toggles_left == 0) restoreFaultLeds();
 }
 
 size_t fileBytes() {
@@ -208,7 +246,9 @@ void datalogSample(const LogSample& s) {
 }
 
 void datalogService() {
-    if (!s_fs_ok || s_count == 0 || !cartIdle()) return;
+    if (!s_fs_ok) return;
+    updateBlink();
+    if (s_count == 0 || !cartIdle()) return;
     s_flushing = true;
     flushChunk(LOG_FLUSH_CHUNK_RECORDS);
     noteFlushProgress();
@@ -223,6 +263,8 @@ void datalogFlushBlocking() {
     }
     noteFlushProgress();
 }
+
+bool datalogLedActive() { return s_blink_toggles_left > 0; }
 
 void datalogStatus() {
     if (!s_fs_ok) { AUTO_SERIAL.println("LOG: disabled"); return; }
@@ -292,5 +334,6 @@ void datalogFlushBlocking() {}
 void datalogStatus() {}
 void datalogErase() {}
 void datalogDump() {}
+bool datalogLedActive() { return false; }
 
 #endif

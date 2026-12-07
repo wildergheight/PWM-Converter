@@ -1,5 +1,6 @@
 #include "OdriveComm.h"
 #include "Config.h"
+#include "DataLog.h"
 
 // --- Wheel Trim Calibration ---
 // Multiplicative correction for mechanical asymmetry (wheel diameter, motor Kv, etc.)
@@ -62,7 +63,7 @@ void checkODriveStatus() {
             case QUERY_AXIS0_ERROR: {
                 int error_code = strtol(response.c_str(), nullptr, 0); // handles 0x... and decimal
                 g_axis0_fault = (error_code != 0);
-                digitalWrite(RIGHT_LED, g_axis0_fault ? HIGH : LOW);
+                if (!datalogLedActive()) digitalWrite(RIGHT_LED, g_axis0_fault ? HIGH : LOW);
                 if (g_axis0_fault) {
                     AUTO_SERIAL.println("FAULT axis0: 0x" + String(error_code, HEX));
                 }
@@ -72,7 +73,7 @@ void checkODriveStatus() {
             case QUERY_AXIS1_ERROR: {
                 int error_code = strtol(response.c_str(), nullptr, 0);
                 g_axis1_fault = (error_code != 0);
-                digitalWrite(LEFT_LED, g_axis1_fault ? HIGH : LOW);
+                if (!datalogLedActive()) digitalWrite(LEFT_LED, g_axis1_fault ? HIGH : LOW);
                 if (g_axis1_fault) {
                     AUTO_SERIAL.println("FAULT axis1: 0x" + String(error_code, HEX));
                 }
