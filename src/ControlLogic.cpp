@@ -2,6 +2,7 @@
 #include "Config.h"
 #include "OdriveComm.h"
 #include "DistanceController.h"
+#include "DataLog.h"
 
 // --- DistanceController ---
 static DistanceController distController = []() {
@@ -20,6 +21,7 @@ static float     g_bearing_filtered  = 0.0f;
 static bool      g_bearing_lpf_ready = false;
 static TurnState g_turn_state        = TURN_STRAIGHT;
 static bool      g_wide_angle        = false; // cautious/speed-cap hysteresis
+static uint8_t g_brake_reason = EV_BRAKE_FAILSAFE;
 
 //================================================================================
 // Helpers
@@ -46,20 +48,24 @@ ControlState determineDesiredState() {
     g_bearing_fault = bearing_lost;
 
     if (espnow_failsafe || espnowData.button_state) {
+        g_brake_reason = espnow_failsafe ? EV_BRAKE_FAILSAFE : EV_BRAKE_BUTTON;
         return STATE_BRAKING;
     } else if (ENABLE_LOW_VOLTAGE_CUTOFF && g_lvc_consecutive_count >= LVC_CONSECUTIVE_READINGS) {
         return STATE_LOW_VOLTAGE_CUTOFF;
     } else if (auto_override || espnowData.auto_mode) {
         if (espnowData.auto_mode && !uwb_fresh) {
             AUTO_SERIAL.println("AUTO: UWB stale - braking");
+            g_brake_reason = EV_BRAKE_UWB_STALE;
             return STATE_BRAKING;
         }
         if (espnowData.auto_mode && !g_uwb_data.valid) {
             AUTO_SERIAL.println("AUTO: UWB invalid - braking");
+            g_brake_reason = EV_BRAKE_UWB_INVALID;
             return STATE_BRAKING;
         }
         if (espnowData.auto_mode && bearing_lost) {
             AUTO_SERIAL.println("AUTO: bearing lost - braking");
+            g_brake_reason = EV_BRAKE_BEARING_LOST;
             return STATE_BRAKING;
         }
         return STATE_VELOCITY_AUTO;
@@ -114,6 +120,7 @@ void executeControlState() {
 #if !TUNING_MODE
             sendOdriveBrake();
             if (g_lvc_activated) {
+                datalogFlushBlocking();
                 while (1) { sendOdriveBrake(); delay(5); }
             }
 #endif
@@ -262,6 +269,21 @@ void executeControlState() {
             AUTO_SERIAL.print(v_forward, 4);                       AUTO_SERIAL.print(",");
             AUTO_SERIAL.print(-g_current_vel_right, 4);            AUTO_SERIAL.print(",");
             AUTO_SERIAL.println(g_current_vel_left, 4);
+#endif
+
+#if FLASH_LOG
+            {
+                LogSample ls;
+                ls.brg_filt_rad = g_bearing_filtered;
+                ls.v_forward    = v_forward;
+                ls.vR           = -g_current_vel_right;
+                ls.vL           = g_current_vel_left;
+                ls.dErr_m       = distController.getLastError();
+                ls.turn         = (uint8_t)g_turn_state;
+                ls.wide_angle   = g_wide_angle;
+                ls.cautious     = cautious;
+                datalogSample(ls);
+            }
 #endif
 
 #if AUTO_DRY_RUN

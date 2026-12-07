@@ -1,9 +1,15 @@
 #include "AutoSerial.h"
 #include "Config.h"
 #include "Globals.h"
+#include "DataLog.h"
 
 static void parseAutoCommand(String cmd) {
     cmd.trim();
+
+    if (cmd == "dump")    { datalogDump();   return; }
+    if (cmd == "erase")   { datalogErase();  return; }
+    if (cmd == "logstat") { datalogStatus(); return; }
+    
     int r_idx = cmd.indexOf('R');
     int l_idx = cmd.indexOf('L');
     int comma_idx = cmd.indexOf(',');

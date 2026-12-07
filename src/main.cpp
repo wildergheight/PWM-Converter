@@ -30,6 +30,8 @@
 #include "EspNowHandler.h"
 #include "AutoSerial.h"
 #include "ControlLogic.h"
+#include "DataLog.h"
+
 
 void setup() {
     AUTO_SERIAL.begin(AUTO_BAUD_RATE);
@@ -44,6 +46,9 @@ void setup() {
     digitalWrite(RIGHT_LED, HIGH);
     digitalWrite(LEFT_LED, HIGH);
     digitalWrite(BATT_LED, HIGH);
+
+    // setup(): BEFORE initEspNow(), so the RAM buffer is allocated before WiFi takes heap
+    datalogInit();
 
     initEspNow();
 
@@ -75,6 +80,8 @@ void loop() {
     g_control_state = desired_state;
 
     executeControlState();
+
+    datalogService();
 }
 
 

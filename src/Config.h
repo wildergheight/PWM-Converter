@@ -2,6 +2,13 @@
 
 #include <Arduino.h>
 
+// --- Flash flight recorder ---
+#define FLASH_LOG true
+constexpr unsigned long LOG_PERIOD_MS            = 100;    // one row per 100 ms in AUTO
+constexpr size_t        LOG_RAM_RECORDS          = 3000;   // 22 B each (~66 KB); shrinks itself if heap is short
+constexpr size_t        LOG_FLUSH_CHUNK_RECORDS  = 93;     // ~2 KB per idle tick
+constexpr size_t        LOG_MIN_FREE_BYTES       = 65536;  // keep this much flash free
+
 // --- Tuning Mode ---
 #define TUNING_MODE false
 
@@ -23,7 +30,7 @@
 #define FULL_STATE_CSV_LOG false
 
 // --- Auto Dry Run ---
-#define AUTO_DRY_RUN true
+#define AUTO_DRY_RUN false
 
 // --- ODrive Serial ---
 #define ODRIVE_SERIAL Serial2
