@@ -77,20 +77,30 @@ ControlState determineDesiredState() {
 void handleStateTransition(ControlState desired_state) {
     if (desired_state == g_control_state) return;
 
+    // Log the AUTO entry before anything else.
+    if (desired_state == STATE_VELOCITY_AUTO && g_control_state != STATE_VELOCITY_AUTO) {
+        datalogEvent(EV_AUTO_ENTER);
+    }
+
     if (g_control_state == STATE_VELOCITY_AUTO && desired_state != STATE_VELOCITY_AUTO) {
+        // Log the exit (with the reason) BEFORE the resets below zero the
+        // velocities and controller state.
+        datalogEvent(desired_state == STATE_BRAKING            ? g_brake_reason
+                   : desired_state == STATE_LOW_VOLTAGE_CUTOFF ? EV_EXIT_LVC
+                                                               : EV_EXIT_TORQUE);
+
         distController.reset();
         g_bearing_lpf_ready = false;
         g_bearing_filtered  = 0.0f;
         g_turn_state        = TURN_STRAIGHT;
         g_wide_angle        = false;
-        g_current_vel_left     = 0.0f;
-        g_current_vel_right    = 0.0f;
-        
+        g_current_vel_left  = 0.0f;
+        g_current_vel_right = 0.0f;
     }
 
-    // NEW: entering torque mode from anywhere else should start the torque
-    // ramp from a known-zero baseline, matching the "c 0 0"/"c 1 0" now sent
-    // in sendOdriveModeTransition, so software and hardware agree.
+    // Entering torque mode from anywhere else should start the torque ramp
+    // from a known-zero baseline, matching the "c 0 0"/"c 1 0" sent in
+    // sendOdriveModeTransition, so software and hardware agree.
     if (desired_state == STATE_TORQUE_ESPNOW && g_control_state != STATE_TORQUE_ESPNOW) {
         g_last_sent_right_torque = 0.0f;
         g_last_sent_left_torque  = 0.0f;
