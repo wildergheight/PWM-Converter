@@ -122,6 +122,10 @@ float DistanceController::update(float measured_distance_m) {
     if (in_deadband) {
         error = 0.0f;
         integral_ *= 0.95f; // decay toward zero each cycle while settled
+    } else {
+        // Subtract the deadband so output ramps from 0 at the edge instead
+        // of jumping to kp * deadband (~0.3 rps) the instant we leave it.
+        error -= copysignf(cfg_.deadband_m, error);
     }
 
     // --- Proportional term ---

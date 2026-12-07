@@ -11,7 +11,7 @@ static uint8_t g_broadcast_addr[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 static unsigned long g_eval_last_pkt_time = 0; // for inter-packet gap, eval-log scope only
 #endif
 
-static void onDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
+static void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
     // Route by packet size:
     //   sizeof(UWBData)     = 10  → Anchor B  (packed struct)
     //   sizeof(ControlData) = 12  → T-Beam remote

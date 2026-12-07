@@ -51,7 +51,7 @@ constexpr float TORQUE_RAMP_RATE     = 2.0f;
 
 // --- Velocity Control ---
 constexpr float MAX_VELOCITY_RPS = 3.0f;
-constexpr float VEL_ACCEL_LIMIT  = 1.5f;
+constexpr float VEL_ACCEL_LIMIT  = 3.0f;  // was 1.5 -- 2s to reach max was too slow to catch a quick walk
 constexpr float VEL_DECEL_LIMIT  = 10.0f;
 
 // --- Bearing / Steering ---
@@ -76,7 +76,7 @@ constexpr float BEARING_WIDE_ANGLE_RAD      = 0.8f;  // ~46 deg
 constexpr float BEARING_WIDE_ANGLE_EXIT_RAD = 0.6f;  // ~34 deg
 
 // Forward speed cap while cautious (wide angle or bearing invalid).
-constexpr float SEARCH_MAX_VEL = 0.35f * MAX_VELOCITY_RPS;
+constexpr float SEARCH_MAX_VEL = 0.5f * MAX_VELOCITY_RPS;  // was 0.35
 
 // Never attempt a turn below this forward speed -- go straight until
 // moving; the drivetrain can't turn reliably at a standstill.
@@ -84,6 +84,17 @@ constexpr float MIN_TURN_VEL = 0.3f;
 
 // Inside wheel speed as a fraction of the outside wheel during a turn.
 constexpr float TURN_INSIDE_RATIO = 0.72f; // 70-75% range
+
+// Inside-wheel ratio at/after the wide-angle threshold. The ratio blends
+// linearly from TURN_INSIDE_RATIO (at BEARING_DEADBAND_RAD) down to this
+// value (at BEARING_WIDE_ANGLE_RAD), so bigger misses get a harder turn.
+// Start conservative (0.25); work toward 0.0 (full inside-wheel stop) if
+// the cart still turns too slowly on wide angles.
+constexpr float TURN_INSIDE_RATIO_WIDE = 0.25f;
+
+// Minimum outside-wheel speed (RPS) during a wide-angle turn, so the turn
+// doesn't depend on the distance PID happening to output enough speed.
+constexpr float WIDE_TURN_OUTSIDE_MIN = 0.8f;
 
 // How long bearing can stay invalid before treating the tag as lost and
 // braking, rather than continuing to guess a direction indefinitely.
@@ -110,4 +121,3 @@ constexpr unsigned long SCAN_START_DELAY_MS = 2000;
 // --- Derived ---
 constexpr float MAX_TORQUE_CHANGE_PER_CYCLE =
     TORQUE_RAMP_RATE * (COMMAND_INTERVAL_MS / 1000.0f);
-

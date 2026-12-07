@@ -6,7 +6,7 @@
 // --- DistanceController ---
 static DistanceController distController = []() {
     DistanceControllerConfig cfg;
-    cfg.kp = 2.0f;
+    cfg.kp = 2.5f;
     return DistanceController(cfg);
 }();
 
@@ -162,6 +162,8 @@ void executeControlState() {
                 AUTO_SERIAL.println(g_uwb_data.bearing_valid ? 1 : 0);
             #endif
 
+            float abs_bearing = fabsf(g_bearing_filtered);
+
             // --- Bearing: light smoothing, no derivative ---
             if (g_uwb_data.bearing_valid) {
                 float bearing_raw = g_uwb_data.bearing_rad;
@@ -172,8 +174,9 @@ void executeControlState() {
                     g_bearing_filtered = BEARING_LPF_ALPHA * bearing_raw
                                        + (1.0f - BEARING_LPF_ALPHA) * g_bearing_filtered;
                 }
+                abs_bearing = fabsf(g_bearing_filtered);
 
-                float abs_bearing = fabsf(g_bearing_filtered);
+                
 
                 // --- Turn state: hysteresis, no continuous scaling ---
                 // Sign convention (bench-verified 9/26): bearing > 0 means
@@ -218,14 +221,28 @@ void executeControlState() {
                 v_forward = fminf(v_forward, SEARCH_MAX_VEL);
             }
 
-            // --- Mix: fixed inside/outside wheel ratio, gated by speed ---
+            // --- Mix: angle-scaled inside ratio ---
             float v_left, v_right;
-            if (v_forward >= MIN_TURN_VEL && g_turn_state == TURN_RIGHT) {
-                v_right = v_forward * TURN_INSIDE_RATIO;
-                v_left  = v_forward;
-            } else if (v_forward >= MIN_TURN_VEL && g_turn_state == TURN_LEFT) {
-                v_left  = v_forward * TURN_INSIDE_RATIO;
-                v_right = v_forward;
+            if (g_turn_state != TURN_STRAIGHT) {
+                // Wide-angle turn: guarantee the outside wheel has enough speed to
+                // turn with, but only if the distance loop wants to move at all
+                // (don't drive into the golfer at the setpoint).
+                float v_outer = v_forward;
+                if (g_wide_angle && v_forward > 0.05f) {
+                    v_outer = fmaxf(v_outer, WIDE_TURN_OUTSIDE_MIN);
+                }
+
+                if (v_outer >= MIN_TURN_VEL) {
+                    float t = constrain((abs_bearing - BEARING_DEADBAND_RAD) /
+                                        (BEARING_WIDE_ANGLE_RAD - BEARING_DEADBAND_RAD), 0.0f, 1.0f);
+                    float ratio = TURN_INSIDE_RATIO + t * (TURN_INSIDE_RATIO_WIDE - TURN_INSIDE_RATIO);
+                    float v_inner = v_outer * ratio;
+
+                    if (g_turn_state == TURN_RIGHT) { v_right = v_inner; v_left = v_outer; }
+                    else                            { v_left  = v_inner; v_right = v_outer; }
+                } else {
+                    v_left = v_right = v_forward;
+                }
             } else {
                 v_left = v_right = v_forward;
             }
