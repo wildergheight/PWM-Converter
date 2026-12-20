@@ -82,8 +82,14 @@ constexpr float BEARING_DEADBAND_EXIT_RAD = 0.15f;  // ~9 deg, exit to straight
 constexpr float BEARING_WIDE_ANGLE_RAD      = 0.8f;  // ~46 deg
 constexpr float BEARING_WIDE_ANGLE_EXIT_RAD = 0.6f;  // ~34 deg
 
-// Forward speed cap while cautious (wide angle or bearing invalid).
-constexpr float SEARCH_MAX_VEL = 0.5f * MAX_VELOCITY_RPS;  // was 0.35
+// Forward-speed caps. 8" wheels: 1 rps = 0.64 m/s, so 3 rps = 1.9 m/s and normal
+// walking (1.3-1.5 m/s) is about 2.0-2.3 rps. A cap below walking pace makes the
+// cart fall behind and lose the tag (the old 1.5 rps cap = 0.96 m/s did exactly that).
+//
+// Wide angle but bearing still valid: barely a cap, stay faster than a walker.
+constexpr float WIDE_ANGLE_MAX_VEL = 0.85f * MAX_VELOCITY_RPS;   // 2.55 rps = 1.6 m/s
+// Bearing invalid (steering blind): moderate cap. BEARING_LOST_STOP_MS is the backstop.
+constexpr float SEARCH_MAX_VEL     = 0.65f * MAX_VELOCITY_RPS;   // 1.95 rps = 1.24 m/s
 
 // Never attempt a turn below this forward speed -- go straight until
 // moving; the drivetrain can't turn reliably at a standstill.
@@ -102,6 +108,16 @@ constexpr float TURN_INSIDE_RATIO_WIDE = 0.25f;
 // Minimum outside-wheel speed (RPS) during a wide-angle turn, so the turn
 // doesn't depend on the distance PID happening to output enough speed.
 constexpr float WIDE_TURN_OUTSIDE_MIN = 0.8f;
+
+// --- Turn anticipation: release a turn early when the bearing is closing fast ---
+// The bearing rate is a least-squares slope over the last few UWB packets. When
+// |bearing| is closing on zero faster than BEARING_LEAD_DEADZONE, the exit test
+// ("bearing < BEARING_DEADBAND_EXIT_RAD") gets credit for (rate - deadzone) * LEAD_S,
+// capped at BEARING_LEAD_MAX_RAD. Entering a turn is NOT affected.
+// Set BEARING_LEAD_S to 0 to disable and get the previous behavior exactly.
+constexpr float BEARING_LEAD_S        = 0.4f;   // seconds of lead on the release test
+constexpr float BEARING_LEAD_DEADZONE = 0.25f;  // rad/s: ignore closing rates below this (noise)
+constexpr float BEARING_LEAD_MAX_RAD  = 0.25f;  // cap on how much lead can add
 
 // How long bearing can stay invalid before treating the tag as lost and
 // braking, rather than continuing to guess a direction indefinitely.

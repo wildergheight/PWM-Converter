@@ -23,6 +23,14 @@ static TurnState g_turn_state        = TURN_STRAIGHT;
 static bool      g_wide_angle        = false; // cautious/speed-cap hysteresis
 static uint8_t g_brake_reason = EV_BRAKE_FAILSAFE;
 
+// --- Bearing rate estimate (for turn anticipation) ---
+constexpr int RATE_N = 5;                          // packets in the regression window (~0.5 s)
+static unsigned long s_rate_t_ms[RATE_N];
+static float         s_rate_b[RATE_N];
+static int           s_rate_count       = 0;
+static unsigned long s_rate_last_pkt_ms = 0;
+static float         g_bearing_rate     = 0.0f;    // rad/s; positive = bearing increasing
+
 //================================================================================
 // Helpers
 //================================================================================
@@ -94,6 +102,8 @@ void handleStateTransition(ControlState desired_state) {
         g_bearing_filtered  = 0.0f;
         g_turn_state        = TURN_STRAIGHT;
         g_wide_angle        = false;
+        s_rate_count        = 0;
+        g_bearing_rate      = 0.0f;
         g_current_vel_left  = 0.0f;
         g_current_vel_right = 0.0f;
     }
@@ -122,6 +132,52 @@ void handleStateTransition(ControlState desired_state) {
 //================================================================================
 // Execute
 //================================================================================
+
+// Least-squares slope of raw bearing over the last few UWB packets. Called every
+// control tick; only does work when a new packet has arrived.
+static void updateBearingRate() {
+    unsigned long pkt_ms = g_last_uwb_data_time;
+    if (pkt_ms == s_rate_last_pkt_ms) return;      // no new packet
+    s_rate_last_pkt_ms = pkt_ms;
+
+    if (!g_uwb_data.bearing_valid) {               // dropout: history no longer contiguous
+        s_rate_count   = 0;
+        g_bearing_rate = 0.0f;
+        return;
+    }
+
+    if (s_rate_count == RATE_N) {                  // drop the oldest sample
+        for (int i = 1; i < RATE_N; i++) {
+            s_rate_t_ms[i - 1] = s_rate_t_ms[i];
+            s_rate_b[i - 1]    = s_rate_b[i];
+        }
+        s_rate_count--;
+    }
+    s_rate_t_ms[s_rate_count] = pkt_ms;
+    s_rate_b[s_rate_count]    = g_uwb_data.bearing_rad;
+    s_rate_count++;
+
+    if (s_rate_count < 3) { g_bearing_rate = 0.0f; return; }
+
+    // Times relative to the newest sample (keeps float precision at any uptime)
+    float t[RATE_N];
+    float t_mean = 0.0f, b_mean = 0.0f;
+    for (int i = 0; i < s_rate_count; i++) {
+        t[i] = -(float)(pkt_ms - s_rate_t_ms[i]) * 0.001f;
+        t_mean += t[i];
+        b_mean += s_rate_b[i];
+    }
+    t_mean /= s_rate_count;
+    b_mean /= s_rate_count;
+
+    float num = 0.0f, den = 0.0f;
+    for (int i = 0; i < s_rate_count; i++) {
+        float dt = t[i] - t_mean;
+        num += dt * (s_rate_b[i] - b_mean);
+        den += dt * dt;
+    }
+    g_bearing_rate = (den > 1e-6f) ? (num / den) : 0.0f;
+}
 
 void executeControlState() {
     switch (g_control_state) {
@@ -179,6 +235,8 @@ void executeControlState() {
                 AUTO_SERIAL.println(g_uwb_data.bearing_valid ? 1 : 0);
             #endif
 
+            updateBearingRate();
+
             float abs_bearing = fabsf(g_bearing_filtered);
 
             // --- Bearing: light smoothing, no derivative ---
@@ -196,6 +254,20 @@ void executeControlState() {
                 
 
                 // --- Turn state: hysteresis, no continuous scaling ---
+                // Turn anticipation: lead applies only to RELEASING a turn. Entering a
+                // turn still uses the filtered bearing alone (lead there makes the state
+                // flicker near the thresholds).
+                float lead_left  = 0.0f;   // added to bearing when deciding to release a LEFT turn
+                float lead_right = 0.0f;   // ... a RIGHT turn
+                if (millis() - g_last_uwb_data_time < 400) {   // rate is stale if packets stopped
+                    float closing_left  = -g_bearing_rate;     // bearing > 0 and shrinking => rate < 0
+                    float closing_right =  g_bearing_rate;     // bearing < 0 and rising to 0 => rate > 0
+                    if (closing_left > BEARING_LEAD_DEADZONE)
+                        lead_left  = -fminf(BEARING_LEAD_S * (closing_left  - BEARING_LEAD_DEADZONE), BEARING_LEAD_MAX_RAD);
+                    if (closing_right > BEARING_LEAD_DEADZONE)
+                        lead_right =  fminf(BEARING_LEAD_S * (closing_right - BEARING_LEAD_DEADZONE), BEARING_LEAD_MAX_RAD);
+                }
+
                 // Sign convention (bench-verified 9/26): bearing > 0 means
                 // the tag is to the LEFT, not the right as first assumed --
                 // dry-run testing showed L/R were swapped.
@@ -210,14 +282,14 @@ void executeControlState() {
                     case TURN_LEFT:
                         if (g_bearing_filtered < -BEARING_DEADBAND_RAD) {
                             g_turn_state = TURN_RIGHT; // strong reversal, skip straight
-                        } else if (g_bearing_filtered < BEARING_DEADBAND_EXIT_RAD) {
+                        } else if (g_bearing_filtered + lead_left < BEARING_DEADBAND_EXIT_RAD) {
                             g_turn_state = TURN_STRAIGHT;
                         }
                         break;
                     case TURN_RIGHT:
                         if (g_bearing_filtered > BEARING_DEADBAND_RAD) {
                             g_turn_state = TURN_LEFT; // strong reversal, skip straight
-                        } else if (g_bearing_filtered > -BEARING_DEADBAND_EXIT_RAD) {
+                        } else if (g_bearing_filtered + lead_right > -BEARING_DEADBAND_EXIT_RAD) {
                             g_turn_state = TURN_STRAIGHT;
                         }
                         break;
@@ -234,8 +306,10 @@ void executeControlState() {
             }
 
             bool cautious = g_wide_angle || !g_uwb_data.bearing_valid;
-            if (cautious) {
-                v_forward = fminf(v_forward, SEARCH_MAX_VEL);
+            if (!g_uwb_data.bearing_valid) {
+                v_forward = fminf(v_forward, SEARCH_MAX_VEL);        // steering blind: moderate cap
+            } else if (g_wide_angle) {
+                v_forward = fminf(v_forward, WIDE_ANGLE_MAX_VEL);    // wide angle: stay faster than a walker
             }
 
             // --- Mix: angle-scaled inside ratio ---
@@ -288,7 +362,7 @@ void executeControlState() {
                 ls.v_forward    = v_forward;
                 ls.vR           = -g_current_vel_right;
                 ls.vL           = g_current_vel_left;
-                ls.dErr_m       = distController.getLastError();
+                ls.dErr_m       = g_bearing_rate;   // NOTE: the dErr_m column now holds bearing rate (rad/s)
                 ls.turn         = (uint8_t)g_turn_state;
                 ls.wide_angle   = g_wide_angle;
                 ls.cautious     = cautious;
