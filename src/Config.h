@@ -57,7 +57,10 @@ constexpr float THROTTLE_EXPO        = 2.3f;
 constexpr float TORQUE_RAMP_RATE     = 2.0f;
 
 // --- Velocity Control ---
-constexpr float MAX_VELOCITY_RPS = 3.0f;
+// Top wheel speed in AUTO. 8" wheels: 1 rps = 0.64 m/s, so 4 rps = 2.55 m/s. The distance PID only
+// asks for more than 3 rps when the tag is >2.85 m ahead, i.e. only when catching up. ODrive vel_limit
+// is 20, so this software limit is the only one. Watch for ODrive axis errors / LVC on the first runs.
+constexpr float MAX_VELOCITY_RPS = 4.0f;
 constexpr float VEL_ACCEL_LIMIT  = 3.0f;  // was 1.5 -- 2s to reach max was too slow to catch a quick walk
 constexpr float VEL_DECEL_LIMIT  = 10.0f;
 
@@ -67,9 +70,15 @@ constexpr float VEL_DECEL_LIMIT  = 10.0f;
 // small continuous differential commands are unreliable (do nothing, then
 // lurch). See ControlLogic.cpp's STATE_VELOCITY_AUTO for how these combine.
 
-// Light smoothing on raw bearing before comparing against zones -- just
-// enough to average out sensor jitter. No derivative term.
-constexpr float BEARING_LPF_ALPHA = 0.3f;
+// Smoothing on raw bearing before comparing against zones. Runs every 20 ms control tick,
+// so alpha 0.03 is a time constant of about 0.65 s. (The old 0.3 was effectively no
+// smoothing: replayed on logged data it let the turn state chatter 18x/min, 61% of the
+// turns lasting under a second; ~0.7 s smoothing cut that to ~5x/min.)
+constexpr float BEARING_LPF_ALPHA = 0.03f;
+// After the filter (re)starts, track faster for a short warm-up so one bad first sample
+// (common when the tag is close to the anchors) doesn't linger.
+constexpr float BEARING_LPF_ALPHA_FAST   = 0.3f;
+constexpr int   BEARING_LPF_WARMUP_TICKS = 25;   // 0.5 s
 
 // Enter/exit thresholds for "turn toward the tag" (hysteresis: exit < enter,
 // so noise near the boundary doesn't flicker the turn state).
@@ -82,14 +91,15 @@ constexpr float BEARING_DEADBAND_EXIT_RAD = 0.15f;  // ~9 deg, exit to straight
 constexpr float BEARING_WIDE_ANGLE_RAD      = 0.8f;  // ~46 deg
 constexpr float BEARING_WIDE_ANGLE_EXIT_RAD = 0.6f;  // ~34 deg
 
-// Forward-speed caps. 8" wheels: 1 rps = 0.64 m/s, so 3 rps = 1.9 m/s and normal
-// walking (1.3-1.5 m/s) is about 2.0-2.3 rps. A cap below walking pace makes the
-// cart fall behind and lose the tag (the old 1.5 rps cap = 0.96 m/s did exactly that).
+// Forward-speed caps (8" wheels: 1 rps = 0.64 m/s; normal walking 1.3-1.5 m/s = 2.0-2.3 rps).
+// A cap below walking pace makes the cart fall behind and lose the tag (the old 1.5 rps cap
+// = 0.96 m/s did exactly that).
 //
-// Wide angle but bearing still valid: barely a cap, stay faster than a walker.
-constexpr float WIDE_ANGLE_MAX_VEL = 0.85f * MAX_VELOCITY_RPS;   // 2.55 rps = 1.6 m/s
-// Bearing invalid (steering blind): moderate cap. BEARING_LOST_STOP_MS is the backstop.
-constexpr float SEARCH_MAX_VEL     = 0.65f * MAX_VELOCITY_RPS;   // 1.95 rps = 1.24 m/s
+// Wide angle with a valid bearing, and bearing invalid (steering blind), deliberately use the
+// SAME cap: at 7-8 m the bearing drops in and out, and two different caps made the speed
+// flutter between them (3-16 toggles per run). BEARING_LOST_STOP_MS is the blind-driving backstop.
+constexpr float WIDE_ANGLE_MAX_VEL = 0.85f * MAX_VELOCITY_RPS;   // 3.4 rps = 2.2 m/s
+constexpr float SEARCH_MAX_VEL     = WIDE_ANGLE_MAX_VEL;
 
 // Never attempt a turn below this forward speed -- go straight until
 // moving; the drivetrain can't turn reliably at a standstill.
@@ -115,9 +125,21 @@ constexpr float WIDE_TURN_OUTSIDE_MIN = 0.8f;
 // ("bearing < BEARING_DEADBAND_EXIT_RAD") gets credit for (rate - deadzone) * LEAD_S,
 // capped at BEARING_LEAD_MAX_RAD. Entering a turn is NOT affected.
 // Set BEARING_LEAD_S to 0 to disable and get the previous behavior exactly.
-constexpr float BEARING_LEAD_S        = 0.4f;   // seconds of lead on the release test
+constexpr float BEARING_LEAD_S        = 0.0f;   // OFF (was 0.4): on unsmoothed bearing the rate is mostly noise
 constexpr float BEARING_LEAD_DEADZONE = 0.25f;  // rad/s: ignore closing rates below this (noise)
 constexpr float BEARING_LEAD_MAX_RAD  = 0.25f;  // cap on how much lead can add
+
+// --- Walker-speed feedforward ---
+// Pure proportional distance control has to fall behind by (walker speed / kp) before it matches
+// your speed -- ~0.9 m at a brisk walk -- so the cart trails at ~2.5 m and surges. The tag's speed
+// away from the cart (range rate + the cart's own closing speed) is estimated from the last few
+// UWB packets and added directly to the PID output.
+constexpr float WHEEL_CIRCUMFERENCE_M = 0.638f;  // 8" wheel: pi * 0.2032 m
+constexpr float FOLLOW_DISTANCE_M     = 1.5f;    // target follow distance (DistanceController setpoint)
+constexpr float FF_GAIN               = 0.6f;    // fraction of the estimated walker speed fed forward (0.8 coasted too close after stops in simulation)
+constexpr float FF_DEADZONE_MPS       = 0.15f;   // ignore estimates below this (range-rate noise ~0.08 m/s)
+constexpr float FF_FADE_M             = 1.0f;    // ramps in over this distance beyond FOLLOW_DISTANCE_M, so
+                                                 // the cart doesn't run into you when you stop
 
 // How long bearing can stay invalid before treating the tag as lost and
 // braking, rather than continuing to guess a direction indefinitely.

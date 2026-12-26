@@ -8,6 +8,8 @@
 static DistanceController distController = []() {
     DistanceControllerConfig cfg;
     cfg.kp = 2.5f;
+    cfg.desired_distance = FOLLOW_DISTANCE_M;
+    cfg.max_output_vel   = MAX_VELOCITY_RPS;   // header default is 3.0; must match the firmware limit
     return DistanceController(cfg);
 }();
 
@@ -29,7 +31,11 @@ static unsigned long s_rate_t_ms[RATE_N];
 static float         s_rate_b[RATE_N];
 static int           s_rate_count       = 0;
 static unsigned long s_rate_last_pkt_ms = 0;
+static float         s_rate_d[RATE_N];
 static float         g_bearing_rate     = 0.0f;    // rad/s; positive = bearing increasing
+static float         g_range_rate       = 0.0f;    // m/s;   positive = tag moving away from the cart
+static float         g_v_ff             = 0.0f;    // rps feedforward added this cycle (for the log)
+static int           g_lpf_warmup       = 0;       // ticks of fast bearing smoothing left
 
 //================================================================================
 // Helpers
@@ -104,6 +110,9 @@ void handleStateTransition(ControlState desired_state) {
         g_wide_angle        = false;
         s_rate_count        = 0;
         g_bearing_rate      = 0.0f;
+        g_range_rate        = 0.0f;
+        g_v_ff              = 0.0f;
+        g_lpf_warmup        = 0;
         g_current_vel_left  = 0.0f;
         g_current_vel_right = 0.0f;
     }
@@ -133,8 +142,10 @@ void handleStateTransition(ControlState desired_state) {
 // Execute
 //================================================================================
 
-// Least-squares slope of raw bearing over the last few UWB packets. Called every
-// control tick; only does work when a new packet has arrived.
+// Least-squares slope of raw bearing (rad/s) and distance (m/s) over the last few UWB
+// packets. Called every control tick; only does work when a new packet has arrived.
+// Both share one history: when the bearing is invalid the anchors are in single-anchor mode
+// (the distance geometry changes), so the history restarts.
 static void updateBearingRate() {
     unsigned long pkt_ms = g_last_uwb_data_time;
     if (pkt_ms == s_rate_last_pkt_ms) return;      // no new packet
@@ -143,6 +154,7 @@ static void updateBearingRate() {
     if (!g_uwb_data.bearing_valid) {               // dropout: history no longer contiguous
         s_rate_count   = 0;
         g_bearing_rate = 0.0f;
+        g_range_rate   = 0.0f;
         return;
     }
 
@@ -150,33 +162,39 @@ static void updateBearingRate() {
         for (int i = 1; i < RATE_N; i++) {
             s_rate_t_ms[i - 1] = s_rate_t_ms[i];
             s_rate_b[i - 1]    = s_rate_b[i];
+            s_rate_d[i - 1]    = s_rate_d[i];
         }
         s_rate_count--;
     }
     s_rate_t_ms[s_rate_count] = pkt_ms;
     s_rate_b[s_rate_count]    = g_uwb_data.bearing_rad;
+    s_rate_d[s_rate_count]    = g_uwb_data.distance_m;
     s_rate_count++;
 
-    if (s_rate_count < 3) { g_bearing_rate = 0.0f; return; }
+    if (s_rate_count < 3) { g_bearing_rate = 0.0f; g_range_rate = 0.0f; return; }
 
     // Times relative to the newest sample (keeps float precision at any uptime)
     float t[RATE_N];
-    float t_mean = 0.0f, b_mean = 0.0f;
+    float t_mean = 0.0f, b_mean = 0.0f, d_mean = 0.0f;
     for (int i = 0; i < s_rate_count; i++) {
         t[i] = -(float)(pkt_ms - s_rate_t_ms[i]) * 0.001f;
         t_mean += t[i];
         b_mean += s_rate_b[i];
+        d_mean += s_rate_d[i];
     }
     t_mean /= s_rate_count;
     b_mean /= s_rate_count;
+    d_mean /= s_rate_count;
 
-    float num = 0.0f, den = 0.0f;
+    float num_b = 0.0f, num_d = 0.0f, den = 0.0f;
     for (int i = 0; i < s_rate_count; i++) {
         float dt = t[i] - t_mean;
-        num += dt * (s_rate_b[i] - b_mean);
-        den += dt * dt;
+        num_b += dt * (s_rate_b[i] - b_mean);
+        num_d += dt * (s_rate_d[i] - d_mean);
+        den   += dt * dt;
     }
-    g_bearing_rate = (den > 1e-6f) ? (num / den) : 0.0f;
+    g_bearing_rate = (den > 1e-6f) ? (num_b / den) : 0.0f;
+    g_range_rate   = (den > 1e-6f) ? (num_d / den) : 0.0f;
 }
 
 void executeControlState() {
@@ -237,6 +255,20 @@ void executeControlState() {
 
             updateBearingRate();
 
+            // --- Walker-speed feedforward (see Config.h) ---
+            g_v_ff = 0.0f;
+            if (g_uwb_data.bearing_valid && s_rate_count >= 3 && millis() - g_last_uwb_data_time < 400) {
+                float cart_mps   = 0.5f * (g_current_vel_left + g_current_vel_right) * WHEEL_CIRCUMFERENCE_M;
+                float cart_los   = cart_mps * cosf(g_bearing_filtered);   // cart's closing speed along the line of sight
+                float walker_mps = g_range_rate + cart_los;               // tag's speed away from the cart
+                float excess     = walker_mps - FF_DEADZONE_MPS;
+                if (excess > 0.0f) {
+                    float fade = constrain((dist - FOLLOW_DISTANCE_M) / FF_FADE_M, 0.0f, 1.0f);
+                    g_v_ff = FF_GAIN * (excess / WHEEL_CIRCUMFERENCE_M) * fade;
+                }
+            }
+            v_forward = constrain(v_forward + g_v_ff, 0.0f, MAX_VELOCITY_RPS);
+
             float abs_bearing = fabsf(g_bearing_filtered);
 
             // --- Bearing: light smoothing, no derivative ---
@@ -245,9 +277,11 @@ void executeControlState() {
                 if (!g_bearing_lpf_ready) {
                     g_bearing_filtered  = bearing_raw;
                     g_bearing_lpf_ready = true;
+                    g_lpf_warmup        = BEARING_LPF_WARMUP_TICKS;
                 } else {
-                    g_bearing_filtered = BEARING_LPF_ALPHA * bearing_raw
-                                       + (1.0f - BEARING_LPF_ALPHA) * g_bearing_filtered;
+                    float a = (g_lpf_warmup > 0) ? BEARING_LPF_ALPHA_FAST : BEARING_LPF_ALPHA;
+                    if (g_lpf_warmup > 0) g_lpf_warmup--;
+                    g_bearing_filtered = a * bearing_raw + (1.0f - a) * g_bearing_filtered;
                 }
                 abs_bearing = fabsf(g_bearing_filtered);
 
@@ -362,7 +396,7 @@ void executeControlState() {
                 ls.v_forward    = v_forward;
                 ls.vR           = -g_current_vel_right;
                 ls.vL           = g_current_vel_left;
-                ls.dErr_m       = g_bearing_rate;   // NOTE: the dErr_m column now holds bearing rate (rad/s)
+                ls.dErr_m       = g_v_ff;           // NOTE: the dErr_m column now holds the feedforward added this cycle (rps)
                 ls.turn         = (uint8_t)g_turn_state;
                 ls.wide_angle   = g_wide_angle;
                 ls.cautious     = cautious;
